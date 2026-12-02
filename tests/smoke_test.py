@@ -285,8 +285,10 @@ class VideoSmokeTest(unittest.TestCase):
                 combined[28:34, 30 + index:45 + index] = (13, 61, 242)
                 frames.append(combined)
             for label, pix_fmt in (("plate", "bgr0"), ("source", "bgr0"), ("mask", "gray"), ("title", "bgra")):
+                audio = ("-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:d=1",
+                         "-c:a", "pcm_s16le") if label == "source" else ()
                 run("ffmpeg", "-v", "error", "-framerate", "4", "-i", work / f"{label}%d.png",
-                    "-c:v", "ffv1", "-pix_fmt", pix_fmt, work / f"{label}.mkv")
+                    *audio, "-c:v", "ffv1", "-pix_fmt", pix_fmt, work / f"{label}.mkv")
             output = work / "restored.mkv"
             run_script(
                 "replace_text.py", "render", work / "source.mkv", output,
@@ -295,6 +297,34 @@ class VideoSmokeTest(unittest.TestCase):
             )
             for index, frame in enumerate(frames):
                 self.assertEqual(rgb_frame(output, str(index / 4)), frame.tobytes())
+
+            review = work / "review.mkv"
+            review_options = (
+                "--clean-plate", work / "plate.mkv", "--mask", work / "mask.mkv",
+                "--start", "0", "--end", "0.75", "--review", "0.25", "1",
+            )
+            report = json.loads(run_script("replace_text.py", "render", work / "source.mkv", review, *review_options))
+            self.assertEqual(report["review"], {"start": 0.25, "end": 1})
+            self.assertEqual(report["size"], [width, height])
+            expected_frames = b"".join(
+                rgb_frame(work / f"{label}.mkv", timestamp)
+                for label, timestamp in (("plate", "0.25"), ("plate", "0.5"), ("source", "0.75"))
+            )
+            self.assertEqual(run(
+                "ffmpeg", "-v", "error", "-i", review, "-pix_fmt", "rgb24", "-f", "rawvideo", "-",
+            ), expected_frames)
+            self.assertEqual(run(
+                "ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+                "stream=index", "-of", "csv=p=0", review,
+            ), b"")
+            bad_review = work / "review-with-title.mkv"
+            rejected_review = subprocess.run(
+                [sys.executable, ROOT / "scripts" / "replace_text.py", "render", work / "source.mkv",
+                 bad_review, *review_options, "--title-overlay", work / "title.mkv"],
+                capture_output=True, check=False,
+            )
+            self.assertIn(b"without --title-overlay", rejected_review.stderr)
+            self.assertFalse(bad_review.exists())
 
             rejected = subprocess.run(
                 [sys.executable, ROOT / "scripts" / "replace_text.py", "render", work / "source.mkv",
