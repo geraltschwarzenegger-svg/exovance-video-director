@@ -41,6 +41,21 @@ def detect_words(frame, language):
     return words
 
 
+def scene_candidates(source, start, end):
+    try:
+        from scenedetect import AdaptiveDetector, detect
+    except ImportError as error:
+        raise RuntimeError('Scene detection needs requirements-analysis.txt.') from error
+    scenes = detect(
+        str(source), AdaptiveDetector(min_scene_len='0.25s'),
+        start_time=start, end_time=end, start_in_scene=True,
+    )
+    return [
+        {'start_seconds': round(first.seconds, 6), 'end_seconds': round(last.seconds, 6)}
+        for first, last in scenes
+    ]
+
+
 def onsets(source, seconds):
     import numpy as np
     rate, hop, window = 16000, 160, 1024
@@ -53,14 +68,16 @@ def onsets(source, seconds):
     frames = signal[index]*np.hanning(window)
     spectrum = np.abs(np.fft.rfft(frames,axis=1))
     flux = np.maximum(0,np.diff(np.log1p(spectrum),axis=0)).mean(axis=1)
-    if not flux.size or float(flux.max()) < 1e-9:
+    if flux.size < 3 or float(flux.max()) < 1e-9:
         return {'note':'No clear transients.', 'candidates_seconds':[]}
     smooth = np.convolve(flux,np.ones(3)/3,mode='same')
-    baseline = np.convolve(smooth,np.ones(41)/41,mode='same')
+    baseline_width = min(41, flux.size if flux.size % 2 else flux.size - 1)
+    baseline = np.convolve(smooth, np.ones(baseline_width) / baseline_width, mode='same')
     strength = smooth-baseline
     selected=[]
+    cutoff = float(np.std(strength)) * .5
     for i in sorted(range(1,len(strength)-1),key=lambda j:-strength[j]):
-        if strength[i] <= max(float(np.std(strength))*.5,0):
+        if strength[i] <= cutoff:
             continue
         if smooth[i] < smooth[i-1] or smooth[i] < smooth[i+1]:
             continue
@@ -83,6 +100,7 @@ def main():
     p.add_argument('--frames',type=int,default=10)
     p.add_argument('--frames-from', type=float, default=0, help='First timestamp to sample, in source seconds.')
     p.add_argument('--frames-to', type=float, help='Last timestamp to sample, in source seconds.')
+    p.add_argument('--scenes', action='store_true', help='Find candidate scene cuts with local PySceneDetect.')
     p.add_argument('--ocr', action='store_true', help='Scan sampled video frames with local Tesseract.')
     p.add_argument('--ocr-language', help='Installed Tesseract language(s), for example eng or eng+rus.')
     p.add_argument('--audio-onsets',action='store_true')
@@ -105,8 +123,8 @@ def main():
     duration=float(meta.get('format',{}).get('duration') or 0)
     result={'source':str(source),'duration_seconds':duration,'streams':meta.get('streams',[])}
     video=next((s for s in meta.get('streams',[]) if s['codec_type']=='video'),None)
-    if (args.ocr or args.frames_from or args.frames_to is not None) and (not video or duration <= 0):
-        p.error('OCR or a frame range requires a video with a known duration.')
+    if (args.scenes or args.ocr or args.frames_from or args.frames_to is not None) and (not video or duration <= 0):
+        p.error('Scene detection, OCR or a frame range requires a video with a known duration.')
     if video and duration>0:
         from PIL import Image,ImageDraw
         video_duration = float(video.get('duration') or duration)
@@ -170,6 +188,11 @@ def main():
         canvas.save(out/'contact.jpg');result['contact_sheet']=str(out/'contact.jpg');result['sample_times_seconds']=actual_times
         if args.ocr:
             result['ocr_samples'] = ocr_samples
+    if args.scenes:
+        try:
+            result['scene_candidates'] = scene_candidates(source, args.frames_from, args.frames_to)
+        except (RuntimeError, ValueError, OSError) as error:
+            p.exit(1, f'Scene detection failed: {error}\n')
     if args.audio_onsets and any(s['codec_type']=='audio' for s in meta.get('streams',[])):
         if not math.isfinite(args.analysis_seconds) or not 0<args.analysis_seconds<=600:
             p.error('Analyze a positive music excerpt of at most 600 seconds.')

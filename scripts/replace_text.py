@@ -10,33 +10,9 @@ import numpy as np
 from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageFont
 
 from export_size import RESOLUTIONS, delivery_size
+from file_outputs import distinct_output, finish, require_file
+from media_formats import check_alpha_sdr, check_sdr
 from verify_export import duration_seconds, frame_rate, probe, rotation_degrees, run, verify_export, video_streams
-
-
-def require_file(path):
-    if not path.is_file():
-        raise ValueError(f'File not found: {path}')
-    return path.resolve()
-
-
-def distinct_output(path, inputs, overwrite):
-    output = path.resolve()
-    if output in inputs:
-        raise ValueError('Use a separate output path.')
-    if output.exists() and not overwrite:
-        raise ValueError('Output exists. Choose a new version or pass --overwrite.')
-    output.parent.mkdir(parents=True, exist_ok=True)
-    return output
-
-
-def finish(staged, output, overwrite):
-    if not staged.is_file() or not staged.stat().st_size:
-        raise RuntimeError('No output was rendered. Check the preview time or input timeline.')
-    if overwrite:
-        staged.replace(output)
-    else:
-        # Publish atomically without replacing a file another render may have created.
-        output.hardlink_to(staged)
 
 
 def png_pixels(path, mode):
@@ -72,6 +48,50 @@ def make_title(args):
         image.save(staged)
         finish(staged, output, args.overwrite)
     return {'output': str(output), 'size': list(image.size), 'position': list(args.position)}
+
+
+def align_plate(args):
+    try:
+        import cv2
+    except ImportError as error:
+        raise ValueError('Plate alignment needs requirements-analysis.txt.') from error
+    marked_path, clean_path = (require_file(path) for path in (args.frame, args.clean_plate))
+    output = distinct_output(args.output, (marked_path, clean_path), args.overwrite)
+    marked, clean = (np.array(png_pixels(path, 'RGB')) for path in (marked_path, clean_path))
+    if output.suffix.lower() != '.png' or marked.shape != clean.shape:
+        raise ValueError('Use equal-size source and clean PNG frames and a PNG output.')
+    x, y, width, height = args.roi
+    rows, cols = marked.shape[:2]
+    if min(x, y) < 0 or min(width, height) <= 0 or x + width > cols or y + height > rows:
+        raise ValueError('The restoration rectangle must fit inside the marked frame.')
+    # Edges of a shifted frame can contain black padding, which biases alignment.
+    border = max(3, round(min(rows, cols) * 0.05))
+    background = np.zeros((rows, cols), dtype=np.uint8)
+    background[border:-border, border:-border] = 255
+    background[y:y + height, x:x + width] = 0
+    gray_marked = cv2.cvtColor(marked, cv2.COLOR_RGB2GRAY)
+    gray_clean = cv2.cvtColor(clean, cv2.COLOR_RGB2GRAY)
+    models = {
+        'translation': cv2.MOTION_TRANSLATION, 'euclidean': cv2.MOTION_EUCLIDEAN, 'affine': cv2.MOTION_AFFINE,
+    }
+    try:
+        correlation, transform = cv2.findTransformECC(
+            gray_clean, gray_marked, np.eye(2, 3, dtype=np.float32), models[args.model],
+            (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 150, 1e-6), background, 5,
+        )
+    except cv2.error as error:
+        raise ValueError('Alignment did not converge. Use a closer clean frame or align it manually.') from error
+    if not math.isfinite(correlation) or correlation < 0.8:
+        raise ValueError(f'Alignment confidence is too low ({correlation:.3f}). Use a closer clean frame.')
+    coverage = cv2.warpAffine(np.ones((rows, cols), dtype=np.float32), transform, (cols, rows))
+    if (coverage[y:y + height, x:x + width] < 0.999).any():
+        raise ValueError('The aligned plate does not cover the whole restoration rectangle.')
+    aligned = cv2.warpAffine(clean, transform, (cols, rows), flags=cv2.INTER_LINEAR)
+    with tempfile.TemporaryDirectory(prefix='.exovance-align-', dir=output.parent) as temp:
+        staged = Path(temp) / output.name
+        Image.fromarray(aligned).save(staged)
+        finish(staged, output, args.overwrite)
+    return {'output': str(output), 'correlation': float(correlation), 'transform': transform.tolist()}
 
 
 def make_mask(args):
@@ -122,17 +142,6 @@ def choose_stream(metadata):
     return videos[0]
 
 
-def check_sdr(video):
-    if video.get('color_transfer') in ('smpte2084', 'arib-std-b67') or video.get('color_primaries') == 'bt2020':
-        raise ValueError('Use an HDR-aware compositor for HDR or BT.2020 sources.')
-    if video.get('pix_fmt') not in {
-        'yuv420p', 'yuvj420p', 'nv12', 'yuv422p', 'yuvj422p', 'yuv444p', 'yuvj444p',
-        'gbrp', 'gbrap', 'rgb24', 'rgba', 'argb', 'abgr', 'bgr24', 'bgr0', 'bgra', 'gray',
-        'yuva420p', 'yuva422p', 'yuva444p',
-    }:
-        raise ValueError('The RGB compositor expects standard 8-bit SDR footage.')
-
-
 def stream_timing(metadata, video):
     container = metadata['format']
     video_length = duration_seconds(video.get('duration'))
@@ -157,11 +166,10 @@ def inspect_layer(path, kind, size, source_video, duration, rate):
         return 0
     metadata = probe(path, strict=True)
     stream = choose_stream(metadata)
-    check_sdr(stream)
-    if kind == 'title' and stream['pix_fmt'] not in {
-        'rgba', 'argb', 'abgr', 'bgra', 'gbrap', 'yuva420p', 'yuva422p', 'yuva444p',
-    }:
-        raise ValueError('A moving replacement title needs a video stream with alpha.')
+    if kind == 'title':
+        check_alpha_sdr(stream)
+    else:
+        check_sdr(stream)
     if kind == 'mask' and stream['codec_name'] not in {'ffv1', 'rawvideo', 'png', 'qtrle'}:
         raise ValueError('Use a lossless video codec for a moving mask so its black and white values survive.')
     layer_length, _, layer_rate = stream_timing(metadata, stream)
@@ -280,6 +288,15 @@ def render(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest='mode', required=True)
+    align = modes.add_parser('align', help='Align a clean PNG using features outside the restoration rectangle.')
+    align.add_argument('frame', type=Path)
+    align.add_argument('clean_plate', type=Path)
+    align.add_argument('output', type=Path)
+    align.add_argument('--roi', type=int, nargs=4, required=True, metavar=('X', 'Y', 'WIDTH', 'HEIGHT'))
+    align.add_argument('--model', choices=['translation', 'euclidean', 'affine'], default='translation')
+    align.add_argument('--overwrite', action='store_true')
+    align.set_defaults(handler=align_plate)
+
     mask = modes.add_parser('mask', help='Build a narrow mask from the difference between two aligned PNG frames.')
     mask.add_argument('frame', type=Path)
     mask.add_argument('clean_plate', type=Path)

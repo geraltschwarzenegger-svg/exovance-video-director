@@ -1,0 +1,11 @@
+{
+  "name": "exovance-motion-example",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "prepare": "node -e \"const fs = require('node:fs'); fs.mkdirSync('assets', { recursive: true }); fs.copyFileSync(require.resolve('gsap/dist/gsap.min.js'), 'assets/gsap.min.js')\""
+  },
+  "dependencies": {
+    "gsap": "3.15.0"
+  }
+}

@@ -8,8 +8,8 @@ from pathlib import Path
 import subprocess
 
 
-def run(command, *, fail_on_stderr=False):
-    result = subprocess.run(command, capture_output=True)
+def run(command, *, fail_on_stderr=False, cwd=None):
+    result = subprocess.run(command, capture_output=True, cwd=cwd)
     if result.returncode or fail_on_stderr and result.stderr:
         message = result.stderr.decode(errors='replace').strip()[-5000:]
         raise RuntimeError(message or f'{command[0]} exited with code {result.returncode}.')
