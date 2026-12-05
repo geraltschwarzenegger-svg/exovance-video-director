@@ -13,13 +13,15 @@
 ```sh
 python scripts/replace_text.py mask marked.png clean.png mask.png --roi 640 780 640 180 --threshold 8 --expand 1
 python scripts/replace_text.py render input.mp4 restored.png --clean-plate clean.png --mask mask.png --start 2 --end 4 --preview-at 3
-python scripts/replace_text.py render input.mp4 review.mkv --clean-plate clean.png --mask mask.png --start 2 --end 4 --review 1.8 4.2
+python scripts/replace_text.py render input.mp4 review.mkv --studio --clean-plate clean.png --mask mask.png --start 2 --end 4 --review 1.8 4.2
 python scripts/replace_text.py title title.png --size 1920 1080 --text "Новый текст" --font /path/to/font.ttf --font-size 42 --position 680 820 --stroke 2
-python scripts/replace_text.py render input.mp4 master.mkv --clean-plate clean.png --mask mask.png --title-overlay title.png --start 2 --end 4
-python scripts/replace_text.py render input.mp4 final.mp4 --clean-plate clean.png --mask mask.png --title-overlay title.png --start 2 --end 4
+python scripts/replace_text.py render input.mp4 master.mkv --studio --reviewed-background review.mkv --clean-plate clean.png --mask mask.png --title-overlay title.png --start 2 --end 4
+python scripts/replace_text.py render input.mp4 final.mp4 --studio --reviewed-background review.mkv --clean-plate clean.png --mask mask.png --title-overlay title.png --start 2 --end 4
 ```
 
-`--start` и `--end` задают отрезок восстановления, а `--review FROM TO` выбирает кадры для просмотра по таймкодам исходника. Проба сохраняется в MKV с FFV1 в размере исходника, без титра и звука. Скрипт возвращает исходные границы пробы в поле `review`.
+`--start` и `--end` задают отрезок восстановления, а `--review FROM TO` выбирает кадры для просмотра по таймкодам исходника. Проба сохраняется в MKV с FFV1 в размере исходника, без титра и звука. Скрипт возвращает исходные границы пробы в поле `review`. Проба должна пересекать отрезок восстановления и может захватывать кадры до и после него. В финальном вызове `--studio` используй `--reviewed-background` только после просмотра соответствующего MKV. Привязка проверяется по исходнику, чистому фону, маске и интервалу восстановления. Для нескольких сцен просмотри каждую пробу и передай несколько флагов `--reviewed-background`. Видимые дефекты и покрытие всех сцен оцениваются при просмотре.
+
+Для удаления запускай финальный рендер без `--title-overlay`. При замене передай новый титр. Для простого добавления подписи используй `watermark_export.py`. Студийный MP4 по умолчанию имеет целевой стандарт 1080p/60 и сохраняет количество звуковых дорожек. Явный `--fps source` сохраняет каденцию. Обычный вызов без `--studio` сохраняет прежний порядок работы и исходную каденцию, если FPS не указан.
 
 Для обычного титра доступна строка или многострочный текст. Для перспективы, анимации и прохода за объектом подготовить прозрачный слой в редакторе и передать его через `--title-overlay`. Видеослои должны иметь размер кадра, постоянную частоту и длительность исходника, начинаться вместе с исходником и быть совмещены до запуска. Видео маски сохранить без потерь, например в FFV1. Скрипт обрабатывает стандартные 8-битные SDR-источники.
 

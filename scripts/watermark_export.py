@@ -3,9 +3,10 @@
 import argparse, json, math, tempfile
 from pathlib import Path
 
+from delivery_profile import expected_fps, mp4_audio_options, parse_fps, target_fps
 from export_size import RESOLUTIONS, delivery_size
 from verify_export import (
-    duration_seconds, frame_rate, probe, rotation_degrees, run, verify_export, video_streams,
+    duration_seconds, probe, rotation_degrees, run, verify_export, video_streams,
 )
 
 
@@ -42,7 +43,9 @@ def main():
     parser.add_argument('--preview-at', type=float)
     parser.add_argument('--resolution', choices=RESOLUTIONS, default='1080p',
                         help='Minimum MP4 resolution. Use source to keep the size or 4k for UHD.')
-    parser.add_argument('--fps', type=int, help='Output frame rate, for example 60. Omit to retain the source cadence.')
+    parser.add_argument('--fps', type=parse_fps,
+                        help='Output FPS (e.g. 60, 30000/1001 or source). Omit to retain source cadence unless using --studio.')
+    parser.add_argument('--studio', action='store_true', help='Use 60 FPS for MP4 unless --fps is specified.')
     parser.add_argument('--overwrite', action='store_true')
     args = parser.parse_args()
     source, output = args.source.resolve(), args.output.resolve()
@@ -61,7 +64,7 @@ def main():
     if not videos:
         parser.error('Source has no video stream.')
     video = videos[0]
-    audio = next((s for s in data['streams'] if s['codec_type'] == 'audio'), None)
+    audio = [stream for stream in data['streams'] if stream['codec_type'] == 'audio']
     width, height = video['width'], video['height']
     if rotation_degrees(video) % 180 == 90:
         width, height = height, width
@@ -76,8 +79,9 @@ def main():
         parser.error('Invalid bottom crop.')
     if args.crop_bottom / height > .05 and not args.allow_large_crop:
         parser.error('Crop exceeds 5%: explain/show the framing trade-off before using --allow-large-crop.')
-    if args.fps is not None and args.fps <= 0:
-        parser.error('Output frame rate must be positive.')
+    final_mp4 = args.preview_at is None and output.suffix.lower() == '.mp4'
+    fps = target_fps(args.fps, studio_mp4=args.studio and final_mp4)
+    expected_rate = expected_fps(video, fps)
     filters = []
     cropped_w, cropped_h = width, height
     if args.crop_bottom:
@@ -86,12 +90,12 @@ def main():
         left = (width-cropped_w)//2
         filters.append(f'crop={cropped_w}:{cropped_h}:{left}:0')
     out_w, out_h = (cropped_w, cropped_h) if args.crop_mode == 'wide' else (width, height)
-    if args.preview_at is None and output.suffix.lower() == '.mp4':
+    if final_mp4:
         out_w, out_h = delivery_size(out_w, out_h, args.resolution)
     if (out_w, out_h) != (cropped_w, cropped_h):
         filters.append(f'scale={out_w}:{out_h}:flags=lanczos')
-    if args.fps is not None:
-        filters.append(f'fps={args.fps}')
+    if fps is not None:
+        filters.append(f'fps={fps}')
     fonts = [args.font] if args.font else [
         Path('/usr/share/fonts/truetype/open-sans/OpenSans-BoldItalic.ttf'),
         Path('/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf')]
@@ -154,26 +158,22 @@ def main():
             filters.append(f"select='gte(t,{args.preview_at})'")
             command += ['-vf', ','.join(filters), '-map', video_map, '-an', '-frames:v', '1', str(render)]
         else:
-            command += ['-vf', ','.join(filters), '-map', video_map, '-map', '0:a:0?', '-c:v', 'libx264', '-threads', '4', '-preset', 'medium', '-crf', '18', '-pix_fmt', 'yuv420p']
-            command += ['-c:a', 'copy'] if not audio or audio['codec_name'] == 'aac' else ['-c:a', 'aac', '-b:a', '192k']
+            command += ['-vf', ','.join(filters), '-map', video_map, '-fps_mode', 'passthrough']
+            if expected_rate is None:
+                command += ['-enc_time_base:v', 'filter']
+            command += ['-c:v', 'libx264', '-threads', '4', '-preset', 'medium', '-crf', '18', '-pix_fmt', 'yuv420p']
+            command += mp4_audio_options(audio)
             command += ['-movflags', '+faststart', str(render)]
         run(command)
         if not render.is_file() or render.stat().st_size == 0:
             parser.error('Render did not produce an output file.')
-        if args.preview_at is None and output.suffix.lower() == '.mp4':
-            # With no --fps, a variable-rate source has no single target FPS.
-            average_fps = frame_rate(video.get('avg_frame_rate'))
-            expected_fps = args.fps
-            if expected_fps is None and average_fps == frame_rate(video.get('r_frame_rate')):
-                expected_fps = average_fps
+        if final_mp4:
             # The input container duration may include unmapped tracks.
-            expected_duration = None
-            if len(data['streams']) == (1 if audio is None else 2):
-                expected_duration = source_duration
+            expected_duration = source_duration if len(data['streams']) == 1 + len(audio) else None
             try:
                 verification = verify_export(
-                    render, size=(out_w, out_h), fps=expected_fps, duration=expected_duration,
-                    audio_required=audio is not None, video_duration=video_duration,
+                    render, size=(out_w, out_h), fps=expected_rate, duration=expected_duration,
+                    audio_required=bool(audio), audio_streams=len(audio), video_duration=video_duration,
                 )
             except (RuntimeError, ValueError, OSError) as error:
                 parser.exit(1, f'MP4 verification failed: {error}\n')
@@ -184,7 +184,7 @@ def main():
               'start':args.start, 'fade':args.fade, 'end':args.end, 'opacity':args.opacity,
               'crop':[cropped_w,cropped_h], 'source_size':[width,height],
               'output_size':[out_w,out_h], 'position':args.position,
-              'effect':args.effect}
+              'effect':args.effect, 'operation':'add'}
     if verification is not None:
         result['verification'] = verification
     print(json.dumps(result, ensure_ascii=False))

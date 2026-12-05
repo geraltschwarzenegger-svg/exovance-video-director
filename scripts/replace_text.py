@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Restore a masked title from a clean plate, then optionally composite a new title."""
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -9,6 +10,7 @@ import tempfile
 import numpy as np
 from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageFont
 
+from delivery_profile import expected_fps, mp4_audio_options, parse_fps, target_fps
 from export_size import RESOLUTIONS, delivery_size
 from file_outputs import distinct_output, finish, require_file
 from media_formats import check_alpha_sdr, check_sdr
@@ -202,6 +204,42 @@ def filter_graph(indices, start, end):
     return ';'.join(filters), '[restored]'
 
 
+REVIEW_TAG = 'EXOVANCE_REVIEW_V1'
+
+
+def overlaps(one, other):
+    return max(one[0], other[0]) < min(one[1], other[1])
+
+
+def review_signature(layers, start, end):
+    digests = []
+    for path in layers[:3]:
+        digest = hashlib.sha256()
+        with path.open('rb') as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b''):
+                digest.update(chunk)
+        digests.append(digest.hexdigest())
+    return {'inputs': digests, 'edit': [start, end]}
+
+
+def check_review(path, signature):
+    metadata = probe(path, strict=True)
+    tag = metadata['format'].get('tags', {}).get(REVIEW_TAG)
+    try:
+        record = json.loads(tag or 'null')
+        times = tuple(float(t) for t in record['range'])
+        valid = (
+            {key: record[key] for key in signature} == signature
+            and len(times) == 2 and all(math.isfinite(t) for t in times)
+            and 0 <= times[0] < times[1] and overlaps(times, signature['edit'])
+        )
+    except (TypeError, KeyError, ValueError, OverflowError):
+        valid = False
+    streams = metadata['streams']
+    if not valid or len(streams) != 1 or streams[0]['codec_type'] != 'video' or streams[0]['codec_name'] != 'ffv1':
+        raise ValueError(f'{path.name}: use a title-free studio review for the same source, plate, mask and edit interval.')
+
+
 def render(args):
     review = args.review
     if review is not None and args.title_overlay:
@@ -209,7 +247,8 @@ def render(args):
     layers = [require_file(p) for p in (args.source, args.clean_plate, args.mask)]
     if args.title_overlay:
         layers.append(require_file(args.title_overlay))
-    output = distinct_output(args.output, layers, args.overwrite)
+    reviewed = [require_file(path) for path in args.reviewed_background]
+    output = distinct_output(args.output, [*layers, *reviewed], args.overwrite)
     suffix = output.suffix.lower()
     if review is not None and suffix != '.mkv':
         raise ValueError('Save the restoration review as an MKV.')
@@ -228,8 +267,24 @@ def render(args):
         raise ValueError('The edit must lie inside the video timeline.')
     if args.preview_at is not None and not 0 <= args.preview_at < duration:
         raise ValueError('The preview time must lie inside the video timeline.')
-    if review is not None and not 0 <= review[0] < review[1] <= duration:
-        raise ValueError('The review interval must lie inside the video timeline.')
+    if review is not None:
+        if not 0 <= review[0] < review[1] <= duration:
+            raise ValueError('The review interval must lie inside the video timeline.')
+        if not overlaps(review, (args.start, end)):
+            raise ValueError('The review interval must overlap the restoration interval.')
+    final = review is None and args.preview_at is None
+    if reviewed and not (args.studio and final):
+        raise ValueError('--reviewed-background applies to a final render with --studio.')
+    if args.studio and final:
+        if not reviewed:
+            raise ValueError('Review the restored background first, then pass --reviewed-background with --studio.')
+        signature = review_signature(layers, args.start, end)
+        for path in reviewed:
+            check_review(path, signature)
+    if args.fps is not None and suffix != '.mp4':
+        raise ValueError('--fps applies to final MP4 output. Previews and masters retain the source cadence.')
+    fps = target_fps(args.fps, studio_mp4=args.studio and suffix == '.mp4')
+    expected_rate = expected_fps(video, fps)
     output_size = delivery_size(*size, args.resolution) if suffix == '.mp4' else size
     source_start = float(video.get('start_time') or 0) - float(metadata['format'].get('start_time') or 0)
     if any(path.suffix.lower() != '.png' for path in layers[1:]) and abs(source_start) > 0.0005:
@@ -246,6 +301,9 @@ def render(args):
         width, height = output_size
         filters += f';{output_label}scale={width}:{height}:flags=lanczos[delivery]'
         output_label = '[delivery]'
+    if fps is not None:
+        filters += f';{output_label}fps={fps}[cadence]'
+        output_label = '[cadence]'
     audio = [stream for stream in metadata['streams'] if stream['codec_type'] == 'audio']
     command = ['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-filter_complex_threads', '2']
     if review is not None:
@@ -257,29 +315,33 @@ def render(args):
         command += ['-ss', str(args.preview_at), '-frames:v', '1', '-pix_fmt', 'rgb24', '-threads', '1', '-update', '1']
     else:
         command += ['-fps_mode', 'passthrough']
-        if review is None:
-            command += ['-map', '0:a?', '-c:a', 'copy']
+        # A fine filter time base avoids rounding VFR timestamps. The default
+        # CFR encoder time base also maintains the final sample duration.
+        if expected_rate is None:
+            command += ['-enc_time_base:v', 'filter']
         if suffix == '.mkv':
             command += ['-c:v', 'ffv1', '-level', '3', '-pix_fmt', 'bgr0']
+            if review is None:
+                command += ['-map', '0:a?', '-c:a', 'copy']
+            elif args.studio:
+                record = {**review_signature(layers, args.start, end), 'range': review}
+                command += ['-metadata', f'{REVIEW_TAG}={json.dumps(record, separators=(",", ":"))}']
         else:
+            command += mp4_audio_options(audio)
             command += ['-c:v', 'libx264', '-crf', '16', '-preset', 'medium', '-pix_fmt', 'yuv420p',
                         '-movflags', '+faststart']
-            for index, stream in enumerate(audio):
-                if stream['codec_name'] != 'aac':
-                    command += [f'-c:a:{index}', 'aac', f'-b:a:{index}', '192k']
     with tempfile.TemporaryDirectory(prefix='.exovance-replace-', dir=output.parent) as temp:
         staged = Path(temp) / output.name
         run([*command, str(staged)], fail_on_stderr=True)
         report = {'output': str(output), 'size': list(output_size), 'source_size': list(size),
-                  'start': args.start, 'end': end}
+                  'start': args.start, 'end': end, 'operation': 'replace' if args.title_overlay else 'remove'}
         if review is not None:
             report['review'] = {'start': review_start, 'end': review_end}
         if suffix == '.mp4':
-            expected_fps = rate if rate == frame_rate(video.get('r_frame_rate')) else None
             expected_total = total_length if len(audio) + 1 == len(metadata['streams']) else None
             report['verification'] = verify_export(
-                staged, size=output_size, fps=expected_fps, duration=expected_total, video_duration=duration,
-                audio_required=bool(audio),
+                staged, size=output_size, fps=expected_rate, duration=expected_total, video_duration=duration,
+                audio_required=bool(audio), audio_streams=len(audio),
             )
         finish(staged, output, args.overwrite)
         return report
@@ -334,6 +396,11 @@ def main():
                          help='Save an MKV excerpt at source size without a title or audio.')
     composite.add_argument('--resolution', choices=RESOLUTIONS, default='1080p',
                            help='Minimum MP4 resolution. PNG previews and MKV masters keep the source size.')
+    composite.add_argument('--fps', type=parse_fps, help='MP4 FPS (e.g. 60, 30000/1001 or source).')
+    composite.add_argument('--studio', action='store_true',
+                           help='Use 60 FPS for MP4 by default and require an approved background review for delivery.')
+    composite.add_argument('--reviewed-background', type=Path, action='append', default=[],
+                           help='Confirm that the matching studio review MKV was watched. Repeat for multiple reviews.')
     composite.add_argument('--overwrite', action='store_true')
     composite.set_defaults(handler=render)
     args = parser.parse_args()

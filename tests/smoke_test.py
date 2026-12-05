@@ -51,6 +51,18 @@ def rgb_frame(path, timestamp):
     )
 
 
+def dual_audio_source(work):
+    source = work / "two-tracks.mp4"
+    run(
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=black:s=320x180:r=30:d=1",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:d=1",
+        "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:d=1",
+        "-map", "0:v:0", "-map", "1:a:0", "-map", "2:a:0", "-c:v", "libx264", "-c:a", "aac",
+        source,
+    )
+    return source
+
+
 class VideoSmokeTest(unittest.TestCase):
     def test_audit_and_watermark_export(self):
         with TemporaryDirectory(prefix="exovance-smoke-") as directory:
@@ -108,6 +120,7 @@ class VideoSmokeTest(unittest.TestCase):
                 "duration_seconds": 3,
                 "video_duration_seconds": 3,
                 "audio_codecs": ["aac"],
+                "audio_streams": 1,
                 "decoded": True,
             })
 
@@ -333,6 +346,134 @@ class VideoSmokeTest(unittest.TestCase):
             )
             self.assertIn(b"needs a video stream with alpha", rejected.stderr)
             self.assertFalse((work / "rejected.mkv").exists())
+
+    def test_studio_add_preserves_both_audio_streams_and_explicit_source_fps(self):
+        with TemporaryDirectory(prefix="exovance-audit-add-") as directory:
+            work = Path(directory)
+            source = dual_audio_source(work)
+            options = ("--studio", "--start", "0", "--position", "bottom-center", "--font", FONT)
+            delivery = work / "studio.mp4"
+            studio = json.loads(run_script("watermark_export.py", source, delivery, *options))
+            self.assertEqual(studio["operation"], "add")
+            self.assertEqual(studio["verification"]["size"], [1920, 1080])
+            self.assertEqual(studio["verification"]["fps"], "60")
+            self.assertEqual(studio["verification"]["audio_streams"], 2)
+
+            original = json.loads(run_script(
+                "watermark_export.py", source, work / "original-cadence.mp4", *options,
+                "--fps", "source", "--resolution", "source",
+            ))
+            self.assertEqual(original["verification"]["size"], [320, 180])
+            self.assertEqual(original["verification"]["fps"], "30")
+            self.assertEqual(original["verification"]["audio_streams"], 2)
+
+            def audio_hash(path, index):
+                return run(
+                    "ffmpeg", "-v", "error", "-i", path, "-map", f"0:a:{index}",
+                    "-c", "copy", "-f", "hash", "-",
+                )
+
+            for index in range(2):
+                self.assertEqual(audio_hash(source, index), audio_hash(delivery, index))
+
+            expected = ("--size", "1920", "1080", "--fps", "60", "--duration", "1", "--audio", "required")
+            verified = json.loads(run_script("verify_export.py", delivery, *expected, "--audio-streams", "2"))
+            self.assertEqual(verified["audio_codecs"], ["aac", "aac"])
+            rejected = subprocess.run(
+                [str(x) for x in (sys.executable, ROOT / "scripts" / "verify_export.py", delivery, *expected,
+                                  "--audio-streams", "1")],
+                capture_output=True,
+            )
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn(b"Audio streams: expected 1, got 2", rejected.stderr)
+
+    def test_studio_restoration_requires_matching_title_free_review(self):
+        with TemporaryDirectory(prefix="exovance-audit-review-") as directory:
+            work = Path(directory)
+            source = dual_audio_source(work)
+            clean, mask, title = (work / f"{name}.png" for name in ("clean", "mask", "title"))
+            Image.new("RGB", (320, 180), "black").save(clean)
+            selected = Image.new("L", (320, 180))
+            selected.paste(255, (10, 10, 30, 20))
+            selected.save(mask)
+            mark = Image.new("RGBA", (320, 180))
+            mark.paste((255, 255, 255, 255), (40, 10, 60, 20))
+            mark.save(title)
+            options = ("--clean-plate", clean, "--mask", mask, "--start", "0", "--end", "0.4")
+
+            def reject(output, arguments, message):
+                rejected = subprocess.run(
+                    [str(x) for x in (sys.executable, ROOT / "scripts" / "replace_text.py", "render",
+                                      source, output, *options, *arguments)], capture_output=True,
+                )
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn(message, rejected.stderr)
+                self.assertFalse(output.exists())
+
+            reject(work / "late.mkv", ("--review", "0.5", "0.8"), b"must overlap")
+            reject(work / "touches.mkv", ("--review", "0.4", "0.8"), b"must overlap")
+            reject(work / "unreviewed.mp4", ("--studio", "--title-overlay", title), b"Review the restored background first")
+            review = work / "review.mkv"
+            preview = json.loads(run_script(
+                "replace_text.py", "render", source, review, *options, "--review", "0.1", "0.55", "--studio",
+            ))
+            self.assertEqual(preview["review"], {"start": 0.1, "end": 0.55})
+
+            approved = ("--studio", "--reviewed-background", review)
+            removal = json.loads(run_script(
+                "replace_text.py", "render", source, work / "removed.mp4", *options, *approved,
+            ))
+            self.assertEqual(removal["operation"], "remove")
+            self.assertEqual(removal["verification"]["size"], [1920, 1080])
+            self.assertEqual(removal["verification"]["fps"], "60")
+            self.assertEqual(removal["verification"]["audio_streams"], 2)
+            replacement = json.loads(run_script(
+                "replace_text.py", "render", source, work / "replaced.mp4", *options, *approved,
+                "--title-overlay", title, "--fps", "source", "--resolution", "source",
+            ))
+            self.assertEqual(replacement["operation"], "replace")
+            self.assertEqual(replacement["verification"]["fps"], "30")
+            self.assertEqual(replacement["verification"]["audio_streams"], 2)
+
+            selected.paste(255, (35, 10, 40, 20))
+            selected.save(mask)
+            reject(work / "stale.mp4", approved, b"same source, plate, mask and edit interval")
+
+    def test_source_cadence_preserves_variable_frame_timestamps(self):
+        with TemporaryDirectory(prefix="exovance-audit-vfr-") as directory:
+            work = Path(directory)
+            source, signed, restored = (work / f"{name}.mp4" for name in ("source", "signed", "restored"))
+            run(
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=black:s=320x180:r=30:d=1",
+                "-vf", "settb=1/1000,setpts='N*33+mod(N,3)*5'",
+                "-fps_mode", "passthrough", "-enc_time_base:v", "filter", "-c:v", "libx264", source,
+            )
+            clean, mask = work / "clean.png", work / "mask.png"
+            Image.new("RGB", (320, 180), "black").save(clean)
+            selected = Image.new("L", (320, 180))
+            selected.paste(255, (10, 10, 30, 20))
+            selected.save(mask)
+
+            run_script(
+                "watermark_export.py", source, signed, "--start", "0", "--position", "bottom-center",
+                "--font", FONT, "--studio", "--fps", "source", "--resolution", "source",
+            )
+            run_script(
+                "replace_text.py", "render", source, restored, "--clean-plate", clean, "--mask", mask,
+                "--fps", "source", "--resolution", "source",
+            )
+
+            def frame_times(path):
+                report = json.loads(run(
+                    "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                    "frame=best_effort_timestamp_time", "-of", "json", path,
+                ))
+                return [frame["best_effort_timestamp_time"] for frame in report["frames"]]
+
+            times = frame_times(source)
+            self.assertEqual(times[:4], ["0.000000", "0.038000", "0.076000", "0.099000"])
+            self.assertEqual(frame_times(signed), times)
+            self.assertEqual(frame_times(restored), times)
 
     def test_mp4_resolution_defaults_to_full_hd_and_supports_4k(self):
         with TemporaryDirectory(prefix="exovance-resolution-") as directory:

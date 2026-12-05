@@ -54,7 +54,7 @@ def duration_seconds(value):
 
 
 def verify_export(path, *, size, fps, duration, audio_required, video_duration=None,
-                  video_codec='h264', pixel_format='yuv420p', audio_codec='aac'):
+                  video_codec='h264', pixel_format='yuv420p', audio_codec='aac', audio_streams=None):
     metadata = probe(path, strict=True)
     container = metadata['format']
     brand = container.get('tags', {}).get('major_brand', '').strip().lower()
@@ -93,6 +93,8 @@ def verify_export(path, *, size, fps, duration, audio_required, video_duration=N
         errors.append('Expected audio, but no audio stream was found.')
     elif not audio_required and audio_codecs:
         errors.append('Expected a silent export without an audio stream.')
+    if audio_streams is not None and len(audio_codecs) != audio_streams:
+        errors.append(f'Audio streams: expected {audio_streams}, got {len(audio_codecs)}.')
     if any(codec != audio_codec for codec in audio_codecs):
         errors.append(f'Audio codec: expected {audio_codec}, got {audio_codecs}.')
 
@@ -113,7 +115,8 @@ def verify_export(path, *, size, fps, duration, audio_required, video_duration=N
     try:
         run([
             'ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-err_detect', 'explode',
-            '-i', str(path), '-map', '0:V', '-map', '0:a?', '-abort_on',
+            '-i', str(path), '-map', '0:V', '-map', '0:a?',
+            '-fps_mode', 'passthrough', '-enc_time_base:v', 'filter', '-abort_on',
             'empty_output_stream', '-f', 'null', '-',
         ], fail_on_stderr=True)
     except RuntimeError as error:
@@ -128,6 +131,7 @@ def verify_export(path, *, size, fps, duration, audio_required, video_duration=N
         'duration_seconds': actual_duration,
         'video_duration_seconds': actual_video_duration,
         'audio_codecs': audio_codecs,
+        'audio_streams': len(audio_codecs),
         'decoded': True,
     }
 
@@ -142,6 +146,7 @@ def main():
     parser.add_argument('--video-duration', type=float,
                         help='Expected video stream duration when it differs from --duration.')
     parser.add_argument('--audio', choices=['required', 'absent'], required=True)
+    parser.add_argument('--audio-streams', type=int, help='Exact expected number of audio streams.')
     parser.add_argument('--video-codec', default='h264')
     parser.add_argument('--pixel-format', default='yuv420p')
     parser.add_argument('--audio-codec', default='aac')
@@ -152,6 +157,9 @@ def main():
     fps = frame_rate(args.fps)
     if fps is None and args.fps != 'variable':
         parser.error('--fps must be a positive number, a positive fraction or variable.')
+    audio_required = args.audio == 'required'
+    if args.audio_streams is not None and (args.audio_streams < 0 or bool(args.audio_streams) != audio_required):
+        parser.error('--audio-streams must be nonnegative and agree with --audio.')
     video_duration = args.duration if args.video_duration is None else args.video_duration
     if min(args.size) <= 0 or any(
         duration_seconds(value) is None for value in (args.duration, video_duration)
@@ -160,7 +168,7 @@ def main():
     try:
         report = verify_export(
             path, size=tuple(args.size), fps=fps, duration=args.duration,
-            audio_required=args.audio == 'required', video_duration=video_duration,
+            audio_required=audio_required, video_duration=video_duration, audio_streams=args.audio_streams,
             video_codec=args.video_codec, pixel_format=args.pixel_format, audio_codec=args.audio_codec,
         )
     except (RuntimeError, ValueError, OSError) as error:
