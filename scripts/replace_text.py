@@ -186,18 +186,26 @@ def inspect_layer(path, kind, size, source_video, duration, rate):
     return stream['index']
 
 
-def filter_graph(indices, start, end):
+def filter_graph(indices, start, end, rate, moving_layers):
     source, plate, mask, *title = indices
     timing = f"enable='gte(t,{start})*lt(t,{end})'"
+
+    def layer_pts(index):
+        if index in moving_layers:
+            # Matroska may round matching frame times to milliseconds. Use the
+            # already-validated constant FPS to align video layers frame by frame.
+            return f'settb={rate.denominator}/{rate.numerator},setpts=N'
+        return 'setpts=PTS-STARTPTS'
+
     filters = [
         f'[0:{source}]format=gbrp[base]',
-        f'[1:{plate}]setpts=PTS-STARTPTS,format=gbrp[plate]',
-        f'[2:{mask}]setpts=PTS-STARTPTS,format=gray,format=gbrp[mask]',
+        f'[1:{plate}]{layer_pts(1)},format=gbrp[plate]',
+        f'[2:{mask}]{layer_pts(2)},format=gray,format=gbrp[mask]',
         f'[base][plate][mask]maskedmerge={timing}[restored]',
     ]
     if title:
         filters += [
-            f'[3:{title[0]}]setpts=PTS-STARTPTS,format=rgba[title]',
+            f'[3:{title[0]}]{layer_pts(3)},format=rgba[title]',
             f'[restored][title]overlay=format=gbrp:{timing}[edited]',
         ]
         return ';'.join(filters), '[edited]'
@@ -259,6 +267,8 @@ def render(args):
     video = choose_stream(metadata)
     check_sdr(video)
     size = stream_size(video)
+    if args.mode == 'remove' and suffix == '.mp4' and any(side % 2 for side in size):
+        raise ValueError('Use an MKV master to preserve odd source dimensions.')
     duration, total_length, rate = stream_timing(metadata, video)
     if duration is None:
         raise ValueError('The input video must have a known duration.')
@@ -274,14 +284,14 @@ def render(args):
             raise ValueError('The review interval must overlap the restoration interval.')
     final = review is None and args.preview_at is None
     if reviewed and not (args.studio and final):
-        raise ValueError('--reviewed-background applies to a final render with --studio.')
+        raise ValueError('--reviewed-background applies to final removal or a final render with --studio.')
     if args.studio and final:
         if not reviewed:
-            raise ValueError('Review the restored background first, then pass --reviewed-background with --studio.')
+            raise ValueError('Review the restored background first, then pass --reviewed-background.')
         signature = review_signature(layers, args.start, end)
         for path in reviewed:
             check_review(path, signature)
-    if args.fps is not None and suffix != '.mp4':
+    if args.fps not in (None, 'source') and suffix != '.mp4':
         raise ValueError('--fps applies to final MP4 output. Previews and masters retain the source cadence.')
     fps = target_fps(args.fps, studio_mp4=args.studio and suffix == '.mp4')
     expected_rate = expected_fps(video, fps)
@@ -292,7 +302,8 @@ def render(args):
     indices = [video['index']]
     indices.extend(inspect_layer(path, kind, size, video, duration, rate)
                    for path, kind in zip(layers[1:], ('plate', 'mask', 'title')))
-    filters, output_label = filter_graph(indices, args.start, end)
+    moving_layers = {index for index, path in enumerate(layers[1:], 1) if path.suffix.lower() != '.png'}
+    filters, output_label = filter_graph(indices, args.start, end, rate, moving_layers)
     if review is not None:
         review_start, review_end = review
         filters += f';{output_label}trim=start={review_start}:end={review_end},setpts=PTS-STARTPTS[review]'
@@ -347,6 +358,22 @@ def render(args):
         return report
 
 
+def add_render_arguments(parser):
+    parser.add_argument('source', type=Path)
+    parser.add_argument('output', type=Path)
+    parser.add_argument('--clean-plate', type=Path, required=True)
+    parser.add_argument('--mask', type=Path, required=True)
+    parser.add_argument('--start', type=float, default=0)
+    parser.add_argument('--end', type=float)
+    preview = parser.add_mutually_exclusive_group()
+    preview.add_argument('--preview-at', type=float)
+    preview.add_argument('--review', type=float, nargs=2, metavar=('FROM', 'TO'),
+                         help='Save an MKV excerpt at source size without a title or audio.')
+    parser.add_argument('--reviewed-background', type=Path, action='append', default=[],
+                        help='Confirm the matching review MKV was watched. Repeat for multiple reviews.')
+    parser.add_argument('--overwrite', action='store_true')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest='mode', required=True)
@@ -383,26 +410,18 @@ def main():
     title.set_defaults(handler=make_title)
 
     composite = modes.add_parser('render', help='Composite the clean plate and replacement title.')
-    composite.add_argument('source', type=Path)
-    composite.add_argument('output', type=Path)
-    composite.add_argument('--clean-plate', type=Path, required=True)
-    composite.add_argument('--mask', type=Path, required=True)
+    add_render_arguments(composite)
     composite.add_argument('--title-overlay', type=Path)
-    composite.add_argument('--start', type=float, default=0)
-    composite.add_argument('--end', type=float)
-    preview = composite.add_mutually_exclusive_group()
-    preview.add_argument('--preview-at', type=float)
-    preview.add_argument('--review', type=float, nargs=2, metavar=('FROM', 'TO'),
-                         help='Save an MKV excerpt at source size without a title or audio.')
     composite.add_argument('--resolution', choices=RESOLUTIONS, default='1080p',
                            help='Minimum MP4 resolution. PNG previews and MKV masters keep the source size.')
     composite.add_argument('--fps', type=parse_fps, help='MP4 FPS (e.g. 60, 30000/1001 or source).')
     composite.add_argument('--studio', action='store_true',
                            help='Use 60 FPS for MP4 by default and require an approved background review for delivery.')
-    composite.add_argument('--reviewed-background', type=Path, action='append', default=[],
-                           help='Confirm that the matching studio review MKV was watched. Repeat for multiple reviews.')
-    composite.add_argument('--overwrite', action='store_true')
     composite.set_defaults(handler=render)
+
+    remove = modes.add_parser('remove', help='Restore the background and deliver at source size and cadence.')
+    add_render_arguments(remove)
+    remove.set_defaults(handler=render, studio=True, title_overlay=None, resolution='source', fps='source')
     args = parser.parse_args()
     try:
         report = args.handler(args)

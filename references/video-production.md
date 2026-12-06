@@ -46,8 +46,8 @@ python scripts/edit_timeline.py examples/timeline.json --output exports/edit.mp4
 ```sh
 python scripts/replace_text.py align work/marked.png work/clean.png work/aligned.png --roi 80 216 185 40
 python scripts/replace_text.py mask work/marked.png work/aligned.png work/mask.png --roi 80 216 185 40
-python scripts/replace_text.py render work/source.mp4 work/review.mkv --clean-plate work/aligned.png --mask work/mask.png --start 0 --end 3 --review 0 3
-python scripts/replace_text.py render work/source.mp4 exports/clean.mp4 --clean-plate work/aligned.png --mask work/mask.png --start 0 --end 3 --resolution source
+python scripts/replace_text.py remove work/source.mp4 work/review.mkv --clean-plate work/aligned.png --mask work/mask.png --start 0 --end 3 --review 0 3
+python scripts/replace_text.py remove work/source.mp4 exports/clean.mp4 --clean-plate work/aligned.png --mask work/mask.png --start 0 --end 3 --reviewed-background work/review.mkv
 ```
 
 Координаты и интервалы в примере условные. На пробе проверь буквы, тень, ореол и продолжение деталей по краям маски. Оцени область в движении. При заблокированной непрозрачным знаком детализации покажи проблемный таймкод и запроси чистый источник. [Расширенный порядок восстановления](text-replacement.md)
