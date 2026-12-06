@@ -1,3 +1,4 @@
 -r requirements.txt
 scenedetect-headless==0.7.3
 opencv-python-headless==5.1.0.95
+scipy>=1.13,<2

@@ -146,6 +146,71 @@ class VideoProductionTest(unittest.TestCase):
                 for actual, wanted in zip(starts, expected):
                     self.assertAlmostEqual(actual, wanted, delta=1 / 24)
 
+    def test_sky_repair_and_reviewed_removal_preserve_moving_light_and_audio(self):
+        with TemporaryDirectory(prefix='exovance-sky-test-') as directory:
+            work = Path(directory)
+            width, height, count, rate = 160, 96, 12, 12
+            clean_y = np.full((count, height, width), 24, dtype=np.uint8)
+            lamp_positions = []
+            for n in range(count):
+                x = 33 + n * 7
+                clean_y[n, 46:51, x:x + 4] = 189
+                lamp_positions.append(x)
+            marked_y = clean_y.copy()
+            marked_y[:, 32:42, 57:61] += 5
+            marked_y[:, 32:36, 57:78] += 1
+            marked_y[:, 32:42, 78:81] += 5
+            neutral = np.full((count, width * height // 2), 128, dtype=np.uint8)
+            planes = np.concatenate((marked_y.reshape(count, -1), neutral), axis=1)
+            raw = work / 'source.yuv'
+            planes.tofile(raw)
+            source = work / 'source.mp4'
+            run(
+                'ffmpeg', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-s', f'{width}x{height}',
+                '-framerate', rate, '-i', raw, '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:d=1',
+                '-c:v', 'libx264', '-qp', '0', '-c:a', 'aac', source,
+            )
+            plate_dir = work / 'candidate'
+            candidate = json.loads(run_script(
+                'prepare_sky.py', source, plate_dir, '--roi', '32', '18', '96', '48',
+            ))
+            self.assertEqual(candidate['status'], 'candidate')
+            self.assertEqual(candidate['frames'], count)
+            mask = Path(candidate['mask'])
+            plate = Path(candidate['plate'])
+            prepared = run('ffmpeg', '-v', 'error', '-i', plate, '-pix_fmt', 'yuv420p', '-f', 'rawvideo', '-')
+            prepared_y = np.frombuffer(prepared, dtype=np.uint8).reshape(count, -1)[:, :width * height]
+            prepared_y = prepared_y.reshape(count, height, width)
+            np.testing.assert_array_equal(prepared_y[:, :18], marked_y[:, :18])
+            self.assertTrue(np.all(prepared_y[:, 34:41, 58:60] == 24))
+            for n, x in enumerate(lamp_positions):
+                np.testing.assert_array_equal(prepared_y[n, 46:51, x:x + 4], clean_y[n, 46:51, x:x + 4])
+
+            delivery, review = work / 'delivery.mp4', work / 'review.mkv'
+            options = ['--clean-plate', plate, '--mask', mask]
+            def reject(*extra):
+                rejected = subprocess.run(
+                    [str(arg) for arg in (sys.executable, ROOT / 'scripts/replace_text.py', 'remove',
+                                          source, delivery, *options, *extra)], capture_output=True,
+                )
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertFalse(delivery.exists())
+                return rejected.stderr
+
+            self.assertIn(b'--reviewed-background', reject())
+            self.assertIn(b'unrecognized arguments', reject('--title-overlay', mask))
+            run_script('replace_text.py', 'remove', source, review, *options, '--review', '0', '1')
+            result = json.loads(run_script(
+                'replace_text.py', 'remove', source, delivery, *options, '--reviewed-background', review,
+            ))
+            self.assertEqual(result['verification']['size'], [width, height])
+            self.assertEqual(result['verification']['fps'], str(rate))
+            self.assertEqual(result['verification']['audio_streams'], 1)
+            self.assertEqual(result['operation'], 'remove')
+            def audio_hash(path):
+                return run('ffmpeg', '-v', 'error', '-i', path, '-map', '0:a:0', '-c:a', 'copy', '-f', 'hash', '-')
+            self.assertEqual(audio_hash(source), audio_hash(delivery))
+
     def test_align_and_restore_a_shifted_plate(self):
         with TemporaryDirectory(prefix='exovance-align-test-') as directory:
             work = Path(directory)

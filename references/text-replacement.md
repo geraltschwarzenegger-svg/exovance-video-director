@@ -1,4 +1,30 @@
-# Замена текста по чистому кадру
+# Восстановление и замена текста по чистому кадру
+
+## Удалить водяной знак
+
+Если знак отдельным слоем, отключи его в монтажном проекте и проверь экспорт. Для запечённого знака сначала найди чистую версию той же сцены. Подготовь PNG для неподвижного фона или синхронное видео для движущегося. Маска должна охватывать штрихи, обводку, тень и свечение. Команда `remove` сохраняет исходный размер и каденцию, требует чистую пробу для финального файла и переносит все аудиодорожки. AAC копируется.
+
+```sh
+python scripts/replace_text.py remove input.mp4 review.mkv --clean-plate clean.png --mask mask.png --start 2 --end 4 --review 1.8 4.2
+python scripts/replace_text.py remove input.mp4 cleaned.mp4 --clean-plate clean.png --mask mask.png --start 2 --end 4 --reviewed-background review.mkv
+```
+
+Первая команда создаёт пробу для просмотра. Запускай вторую после проверки на обычной скорости и покадрово. Сверь края маски, продолжение контуров, фактуру, свет и движение. Для нескольких затронутых сцен собери и просмотри пробы каждой сцены, затем повтори флаг `--reviewed-background` для каждой. Флаг подтверждает просмотр, а скрипт сверяет исходник, слой, маску и интервал. В MKV можно сохранить исходные нечётные размеры или звуковые кодеки, требующие другого контейнера.
+
+### Слабый след на гладком небе
+
+Если после прошлой ретуши на тёмном небе остался слабый контур, подготовь локальный слой для проверки. `prepare_sky.py` продолжает градиенты от границ указанной области и ограничивает поправку по яркости и цвету. Яркие огни защищены от правки. Метод рассчитан на запечатанный слабый остаточный след в SDR `yuv420p` с постоянным FPS и обычной ориентацией. Для читаемой непрозрачной надписи, лица, фактурной стены или сложного перекрытия подбери чистые совпадающие кадры.
+
+```sh
+python -m pip install -r requirements-analysis.txt
+python scripts/prepare_sky.py input.mp4 work/sky --roi 42 176 210 54
+python scripts/replace_text.py remove input.mp4 work/sky-review.mkv --clean-plate work/sky/plate.mkv --mask work/sky/mask.png --review 2.5 5.5
+python scripts/replace_text.py remove input.mp4 cleaned.mp4 --clean-plate work/sky/plate.mkv --mask work/sky/mask.png --reviewed-background work/sky-review.mkv
+```
+
+Координаты и секунды в примере относятся к конкретному ролику. Выбери свою область по полноразмерному кадру с запасом вокруг букв. Проверь, что контур исчез и движущиеся огни выглядят естественно. При видимом дефекте покажи таймкод и запроси подходящий исходник. Скрытые во всех кадрах детали требуют чистого материала для точного восстановления.
+
+## Заменить надпись
 
 1. Найти все появления старой надписи и точные границы отрезка. Использовать [аудит кадров](../scripts/media_audit.py) и визуальную сверку. Захватить обводку, тень и свечение.
 2. Найти чистую версию той же сцены и совместить её с исходником. Для неподвижного фона подходит PNG. Для движения использовать синхронизированную дорожку чистого фона и при необходимости анимированную маску. Сверить перспективу, свет и перекрытия на нескольких кадрах.
@@ -13,13 +39,15 @@
 ```sh
 python scripts/replace_text.py mask marked.png clean.png mask.png --roi 640 780 640 180 --threshold 8 --expand 1
 python scripts/replace_text.py render input.mp4 restored.png --clean-plate clean.png --mask mask.png --start 2 --end 4 --preview-at 3
-python scripts/replace_text.py render input.mp4 review.mkv --clean-plate clean.png --mask mask.png --start 2 --end 4 --review 1.8 4.2
+python scripts/replace_text.py render input.mp4 review.mkv --studio --clean-plate clean.png --mask mask.png --start 2 --end 4 --review 1.8 4.2
 python scripts/replace_text.py title title.png --size 1920 1080 --text "Новый текст" --font /path/to/font.ttf --font-size 42 --position 680 820 --stroke 2
-python scripts/replace_text.py render input.mp4 master.mkv --clean-plate clean.png --mask mask.png --title-overlay title.png --start 2 --end 4
-python scripts/replace_text.py render input.mp4 final.mp4 --clean-plate clean.png --mask mask.png --title-overlay title.png --start 2 --end 4
+python scripts/replace_text.py render input.mp4 master.mkv --studio --reviewed-background review.mkv --clean-plate clean.png --mask mask.png --title-overlay title.png --start 2 --end 4
+python scripts/replace_text.py render input.mp4 final.mp4 --studio --reviewed-background review.mkv --clean-plate clean.png --mask mask.png --title-overlay title.png --start 2 --end 4
 ```
 
-`--start` и `--end` задают отрезок восстановления, а `--review FROM TO` выбирает кадры для просмотра по таймкодам исходника. Проба сохраняется в MKV с FFV1 в размере исходника, без титра и звука. Скрипт возвращает исходные границы пробы в поле `review`.
+`--start` и `--end` задают отрезок восстановления, а `--review FROM TO` выбирает кадры для просмотра по таймкодам исходника. Проба сохраняется в MKV с FFV1 в размере исходника, без титра и звука. Скрипт возвращает исходные границы пробы в поле `review`. Проба должна пересекать отрезок восстановления и может захватывать кадры до и после него. В финальном вызове `--studio` используй `--reviewed-background` только после просмотра соответствующего MKV. Привязка проверяется по исходнику, чистому фону, маске и интервалу восстановления. Для нескольких сцен просмотри каждую пробу и передай несколько флагов `--reviewed-background`. Видимые дефекты и покрытие всех сцен оцениваются при просмотре.
+
+Для удаления используй [команду `remove`](#удалить-водяной-знак). При замене передай новый титр через `--title-overlay`. Для простого добавления подписи используй `watermark_export.py`. Студийный MP4 при замене по умолчанию имеет целевой стандарт 1080p/60 и сохраняет количество звуковых дорожек. Явный `--fps source` сохраняет каденцию. Обычный вызов без `--studio` сохраняет прежний порядок работы и исходную каденцию, если FPS не указан.
 
 Для обычного титра доступна строка или многострочный текст. Для перспективы, анимации и прохода за объектом подготовить прозрачный слой в редакторе и передать его через `--title-overlay`. Видеослои должны иметь размер кадра, постоянную частоту и длительность исходника, начинаться вместе с исходником и быть совмещены до запуска. Видео маски сохранить без потерь, например в FFV1. Скрипт обрабатывает стандартные 8-битные SDR-источники.
 

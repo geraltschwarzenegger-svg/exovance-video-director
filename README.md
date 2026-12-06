@@ -65,6 +65,8 @@ python scripts/media_audit.py input.mp4 --out-dir work/audit --frames 20 --ocr
 
 ## Монтаж и восстановление
 
+Начни с [проверяемого удаления водяного знака](references/text-replacement.md#удалить-водяной-знак). Команда `remove` восстанавливает фон по подготовленному слою и требует просмотра чистой пробы. Для остаточного следа на гладком небе есть `prepare_sky.py`.
+
 Для Exovance Studio в ChatGPT скопируй [готовые инструкции проекта](docs/chatgpt-project-instructions.md) в настройки проекта. В них описаны разбор референса, монтаж под музыку, восстановление полного кадра и проверка MP4.
 
 Навык [`exovance-production`](.agents/skills/exovance-production/SKILL.md) доступен в рабочей папке Codex. [Команды производства](references/video-production.md) описывают монтаж JSON-таймлайна, поиск склеек, совмещение PNG-фона, субтитры и анимацию в HyperFrames. Для проверки таймлайна без рендера используется `edit_timeline.py --check`.

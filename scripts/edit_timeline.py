@@ -288,7 +288,7 @@ def render(plan, output, overwrite):
         staged = staging / 'delivery.mp4'
         run([*command, '-movflags', '+faststart', str(staged)], cwd=staging, fail_on_stderr=True)
         report['verification'] = verify_export(
-            staged, size=size, fps=fps, duration=float(total), video_duration=float(total), audio_required=audio,
+            staged, size=size, fps=fps, duration=float(total), video_duration=float(total), audio_required=audio, audio_streams=int(audio),
         )
         # The general validator allows duration rounding. Exact cut timing requires an exact frame count.
         if int(video_streams(probe(staged, strict=True))[0].get('nb_frames') or 0) != report['frames']:
